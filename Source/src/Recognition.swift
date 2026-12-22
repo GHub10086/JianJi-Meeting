@@ -182,6 +182,44 @@ final class Recognition {
         defer {SherpaOnnxDestroyOfflineRecognizerResult(p)}
         return String(cString:p.pointee.text).replacingOccurrences(of:"<\\|[^>]*\\|>",with:"",options:.regularExpression).trimmingCharacters(in:.whitespacesAndNewlines)
     }
+    // Only the recognizer receives padded/retimed audio. Timestamps, speaker
+    // embeddings, and movie samples always refer to the unmodified input.
+    private func transcribe(_ audio:[Float]) -> String {
+        let tail=[Float](repeating:0,count:2400)
+        let first=decode([Float](repeating:0,count:1600)+audio+tail)
+        guard audio.count>=24000, first.count>=8,
+              first.unicodeScalars.filter({(0x4e00...0x9fff).contains($0.value)}).count>=6 else {return first}
+        func secondRead(_ speed:Double) -> String {
+            let length=Int(Double(audio.count-2)/speed)
+            var shifted=[Float](repeating:0,count:length+tail.count)
+            for i in 0..<length {
+                let x=Double(i)*speed, j=Int(x), w=Float(x-Double(j))
+                shifted[i]=audio[j]*(1-w)+audio[j+1]*w
+            }
+            return decode(shifted)
+        }
+        let alt=secondRead(0.85)
+        // Accept only a short local disagreement with independent acoustic
+        // support. Never rewrite the transcript from a list of replacement words.
+        guard Self.compatible(first,alt), secondRead(0.80)==alt else {return first}
+        return alt
+    }
+    static func compatible(_ first:String,_ alt:String) -> Bool {
+        guard !alt.isEmpty,alt != first else {return false}
+        let left=first.commonPrefix(with:alt).count
+        let a=first.dropFirst(left), b=alt.dropFirst(left)
+        let right=zip(a.reversed(),b.reversed()).prefix(while:{$0==$1}).count
+        let old=a.dropLast(right), new=b.dropLast(right)
+        let changed=max(old.count,new.count)
+        guard !old.isEmpty,!new.isEmpty,changed<=4,changed*4<=min(first.count,alt.count) else {return false}
+        if first.contains(where:{$0.isNumber}) || alt.contains(where:{$0.isNumber}) {return false}
+        let transactionWords=["支付","付款","收款","转账","汇款","退款","报销","借款","扣款","还款"]
+        if transactionWords.contains(where:{first.contains($0) != alt.contains($0)}) {return false}
+        let protected=CharacterSet(charactersIn:"零〇一二两三四五六七八九十百千万亿点元块号年月周天时分秒不未没无否别勿")
+        return (String(old)+String(new)).unicodeScalars.allSatisfy {
+            (0x4e00...0x9fff).contains($0.value) && !protected.contains($0)
+        }
+    }
     func accept(_ samples:[Float], mic: Bool, end: Double, flush: Bool = false) {
         let idx = mic ? 0 : 1
         if !samples.isEmpty {lastEnd[idx]=end}
@@ -189,7 +227,7 @@ final class Recognition {
             let parts = mic ? [0..<audio.count] : self.segments(audio)
             for range in parts {
                 let part = Array(audio[range])
-                let text = self.decode(part)
+                let text = self.transcribe(part)
                 if !text.isEmpty {
                     let who = mic ? 0 : self.voices.identify(part)
                     output(Utterance(time:start+Double(range.lowerBound)/16000, duration:Double(range.count)/16000,speaker:who,text:text))

@@ -56,14 +56,16 @@ import AVFoundation
         if meeting.active {
             if !quitting {
                 quitting=true
-                DispatchQueue.main.async { [weak self] in self?.meeting.stop() }
+                if meeting.phase != .done {
+                    DispatchQueue.main.async { [weak self] in self?.meeting.stop() }
+                }
             }
             return .terminateLater
         }
         if !meeting.diskError.isEmpty {
-            let a=NSAlert();a.messageText="文字稿未能保存，仍要退出吗？"
-            a.informativeText="可以先取消并复制文稿。"
-            a.addButton(withTitle:"取消");a.addButton(withTitle:"退出")
+            let a=NSAlert();a.messageText="文字稿或纪要尚未保存，仍要退出吗？"
+            a.informativeText="退出会丢失未保存的更改。取消后可重试、另存或复制文字稿。"
+            a.addButton(withTitle:"取消");a.addButton(withTitle:"放弃未保存的更改并退出")
             return a.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
         }
         return .terminateNow

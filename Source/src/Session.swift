@@ -36,6 +36,7 @@ final class Session: ObservableObject {
     @Published var silentRemote=false
     @Published var preparing="载入本地语音模型…"
     @Published var saved=false
+    @Published private(set) var savedElsewhere=false
     let movie=ScreenRecorder()
     var finished:(()->Void)?
     private var capture:AudioCapture?
@@ -46,22 +47,31 @@ final class Session: ObservableObject {
     private var meter=Meter()
     private var origin=0.0, latestRemote=0.0, lastRun = -100.0
     private var revision=0
+    // Keep ASR cluster IDs independent of the editable, meeting-local speaker numbers.
+    private var speakerMap=[Int:Int]()
+    private var maxSpeaker=0
     private var lastCount=0
     private var ticket=UUID()
     private var dataRoot:URL {Bundle.main.resourceURL!.appendingPathComponent("Speech")}
     var lines:[Utterance] {record?.lines ?? []}
     var names:[Int:String] {record?.names ?? [:]}
+    var displayNames:[Int:String] {record?.labels ?? [:]}
+    var nextSpeaker:Int {max(maxSpeaker,record?.speakers.max() ?? 0, names.keys.max() ?? 0)+1}
+    var canBegin:Bool {diskError.isEmpty && !summarizing && !running && phase != .finalizing}
     var running:Bool {phase == .live || phase == .paused}
-    var active:Bool {running || phase == .loading || phase == .finalizing}
+    var active:Bool {running || phase == .loading || phase == .finalizing || summarizing}
     var canUpdate:Bool {phase == .live || phase == .paused || phase == .done}
     private var now:Double { ProcessInfo.processInfo.systemUptime }
     func begin(){
-        guard capture==nil && phase != .finalizing else {return}
+        guard capture==nil, canBegin else {return}
+        // All-system capture is a one-meeting opt-in. Do not re-enable a muted mic.
+        if source == .system {source = .tencent}
+        speakerMap.removeAll();maxSpeaker=0
         ticket=UUID()
         movie.reset()
         let token=ticket, root=dataRoot
         phase = .loading; preparing="载入本地语音模型…"
-        elapsed=0; notice=""; diskError=""; saved=false; record=nil
+        elapsed=0; notice=""; diskError=""; saved=false; savedElsewhere=false; record=nil
         lastRun = -100; lastCount=0; revision=0; lastSummary=0
         notes=nil; summarizing=false; silentRemote=false
         work.async { [self] in
@@ -164,6 +174,7 @@ final class Session: ObservableObject {
         if let recognizer {work.async {recognizer.finish()}}
     }
     func changeInputs(to selection:Source,mic:Bool) {
+        guard running else {return}
         let restart=phase == .live
         if restart {pause(keepVideo:true)}
         source=selection
@@ -189,8 +200,17 @@ final class Session: ObservableObject {
             else {self.summarize(final:true)}
         }
     }
-    private func add(_ item:Utterance) {
+    private func add(_ raw:Utterance) {
         guard record != nil else {return}
+        var item=raw
+        if raw.speaker>0 {
+            if let mapped=speakerMap[raw.speaker] {item.speaker=mapped}
+            else {
+                maxSpeaker=nextSpeaker
+                speakerMap[raw.speaker]=maxSpeaker
+                item.speaker=maxSpeaker
+            }
+        }
         let i=lines.lastIndex(where:{$0.time<=item.time}).map{$0+1} ?? 0
         record?.lines.insert(item,at:i)
         persist()
@@ -199,23 +219,54 @@ final class Session: ObservableObject {
         guard let index=lines.firstIndex(where:{$0.id==id}),canUpdate else {return}
         let clean=text.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !clean.isEmpty else {return}
-        record?.lines[index].speaker=speaker; record?.lines[index].text=clean
+        // -2 means "new" until Save, including when another speaker arrived with the sheet open.
+        let destination = speaker == -2 ? nextSpeaker : speaker
+        guard destination >= -1 else {return}
+        maxSpeaker=max(maxSpeaker,destination)
+        record?.lines[index].speaker=destination; record?.lines[index].text=clean
         if original>=0 {
-            let cleanName=name.trimmingCharacters(in:.whitespacesAndNewlines)
+            let cleanName=name.components(separatedBy:.newlines).joined(separator:" ").trimmingCharacters(in:.whitespacesAndNewlines)
             record?.names[original]=cleanName.isEmpty ? nil : String(cleanName.prefix(22))
         }
-        notes=nil;lastCount=0;lastRun = -100
+        lastCount=0;lastRun = -100
         revision+=1
+        if phase == .done {summarize()} else {notes=nil}
         persist()
-        if phase == .done {summarize()}
     }
     func persist(){
         guard record != nil && !lines.isEmpty else {return}
         record?.duration=elapsed
         do {
-            try record?.save(notes,final:phase == .done)
-            saved=true; diskError=""
+            if phase == .done && summarizing {
+                // Keep the last complete minutes until the latest revision is ready.
+                try record?.saveTranscript()
+                saved=false
+            } else {
+                try record?.save(notes,final:phase == .done)
+                saved=true
+            }
+            diskError=""
         } catch { saved=false;diskError="保存失败，请复制文字稿。"+error.localizedDescription }
+    }
+    func saveElsewhere(_ parent:URL) {
+        guard phase == .done, !summarizing, let old=record, !old.lines.isEmpty else {return}
+        do {
+            let fresh=try Record.create(base:parent)
+            var copy=old
+            copy.folder=fresh.folder
+            try copy.save(notes,final:true)
+            record=copy
+            saved=true; diskError=""
+            savedElsewhere=true
+        } catch {saved=false;diskError="另存失败，请重试或复制文字稿。"+error.localizedDescription}
+    }
+    func chooseSaveFolder() {
+        let panel=NSOpenPanel()
+        panel.canChooseFiles=false;panel.canChooseDirectories=true
+        panel.allowsMultipleSelection=false;panel.canCreateDirectories=true
+        panel.prompt="另存到这里"
+        panel.message="会在所选位置新建文件夹，保存本场文字稿和纪要。已录视频保留在原位置。"
+        if panel.runModal() == .OK, let url=panel.url {saveElsewhere(url)}
     }
     func summarize(final:Bool=false){
         guard var snapshot=record,!snapshot.lines.isEmpty else {return}
@@ -223,11 +274,8 @@ final class Session: ObservableObject {
         summarizing=true;lastRun=elapsed;lastCount=lines.count
         let token=ticket,rev=revision,at=elapsed
         if !final && phase != .done {
-            var n=0
-            snapshot.lines = Array(snapshot.lines.reversed().prefix {row in
-                n+=row.text.utf8.count+40
-                return n<14500
-            }.reversed())
+            snapshot.names=snapshot.labels
+            snapshot.lines = snapshot.recentLines()
         }
         let frozen=snapshot
         ai.async {
@@ -242,6 +290,7 @@ final class Session: ObservableObject {
                     return
                 }
                 self.notes=result;self.lastSummary=at;self.persist()
+                if self.phase == .done {self.finished?()}
             }
         }
     }

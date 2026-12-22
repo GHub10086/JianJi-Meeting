@@ -32,22 +32,32 @@ struct Summarizer {
 
 
         """
-        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("jj-"+UUID().uuidString)
-        try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
-        defer {try? FileManager.default.removeItem(at:temp)}
-        let file=temp.appendingPathComponent("input")
-        try prompt.write(to:file,atomically:true,encoding:.utf8)
-        let task=Process(), pipe=Pipe()
+        // Keep meeting material out of files and command-line arguments.
+        let task=Process(), pipe=Pipe(), input=Pipe()
         task.executableURL=runner
-        task.currentDirectoryURL=temp
+        task.currentDirectoryURL=runner.deletingLastPathComponent()
         task.environment=["HOME":NSHomeDirectory(),"TMPDIR":NSTemporaryDirectory(),"PATH":"/usr/bin:/bin","LC_ALL":"en_US.UTF-8"]
-        task.arguments=["-m",model.path,"-f",file.path,"-n","1050","--temp","0.08","--seed","7","--repeat-penalty","1.08","--no-warmup","--offline","-no-cnv","--no-display-prompt","--no-escape","--color","off","-c","12288","-t","6","-fit","off"] + (cpu ? ["--device","none","-ngl","0"] : [])
-        task.standardInput=FileHandle.nullDevice
+        task.arguments=["-m",model.path,"-f","/dev/stdin","-n","1050","--temp","0.08","--seed","7","--repeat-penalty","1.08","--no-warmup","--offline","-no-cnv","--no-display-prompt","--no-escape","--color","off","-c","12288","-t","6","-fit","off"] + (cpu ? ["--device","none","-ngl","0"] : [])
+        task.standardInput=input
         task.standardOutput=pipe
         task.standardError=FileHandle.nullDevice
+        let writer=input.fileHandleForWriting
+        guard fcntl(writer.fileDescriptor,F_SETNOSIGPIPE,1) != -1 else {
+            throw MeetingError("无法配置本地摘要管道。")
+        }
         try task.run()
         let timeout=DispatchWorkItem { if task.isRunning {task.terminate()} }
         DispatchQueue.global().asyncAfter(deadline:.now()+180,execute:timeout)
+        do {
+            try writer.write(contentsOf:Data(prompt.utf8))
+            try writer.close()
+        } catch {
+            try? writer.close()
+            timeout.cancel()
+            if task.isRunning {task.terminate()}
+            if !cpu {return try generate(raw,cpu:true)}
+            throw error
+        }
         let bytes=pipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
         timeout.cancel()
@@ -62,32 +72,78 @@ struct Summarizer {
     }
     // Unknown task owners are withheld even if a name occurs somewhere in the text.
     static func validate(_ text:String,record:Record) -> Minutes {
-        let allowed = Set(record.speakers.filter{$0 >= 0}.map{nameFor($0,record.names)})
+        let labels=record.labels
+        let allowed = Set(record.speakers.filter{$0 >= 0}.map{nameFor($0,labels)})
         var readingTasks=false
+        let whitespace=CharacterSet.whitespacesAndNewlines
+        let decoration=CharacterSet(charactersIn:" #>*_：:\t　【】")
         let rows=text.components(separatedBy:"\n").map {row -> String in
-            let clean=row.replacingOccurrences(of:"**",with:"").trimmingCharacters(in:.whitespaces)
-            if clean.hasPrefix("#") {readingTasks=clean.contains("待办");return row}
-            guard readingTasks,!clean.isEmpty,clean != "暂无",clean != "- 暂无" else {return row}
-            let cells=clean.replacingOccurrences(of:"|",with:"｜").components(separatedBy:"｜")
-                .map{$0.trimmingCharacters(in:CharacterSet(charactersIn:"- *•　"))}.filter{!$0.isEmpty}
-            guard cells.count>=2 else {return "- 待核对　"+clean.trimmingCharacters(in:CharacterSet(charactersIn:"- *•　"))}
-            if cells[0]=="负责人" {return ""}
+            let clean=row.replacingOccurrences(of:"**",with:"").replacingOccurrences(of:"__",with:"")
+                .trimmingCharacters(in:whitespace)
+            let heading=clean.trimmingCharacters(in:decoration)
+                .replacingOccurrences(of:#"^([一二三四五六七八九十0-9]+[、.．)）]\s*)"#,with:"",options:.regularExpression)
+            let category=String(heading.prefix(while:{!"(（【".contains($0)})).trimmingCharacters(in:whitespace)
+            if ["待办","待办事项","行动项","行动事项","后续行动","任务清单"].contains(category) {
+                readingTasks=true
+                return row
+            }
+            if ["会议要点","已定事项","待确认","待确认事项","决策","会议总结"].contains(heading) && !clean.contains("｜") {
+                readingTasks=false
+                return row
+            }
+            if clean.hasPrefix("#") && !clean.contains("｜") && !clean.contains("|") {
+                readingTasks=heading.contains("待办") || heading.contains("行动")
+                return row
+            }
+            guard readingTasks, !clean.isEmpty, clean != "暂无", clean != "- 暂无" else {return row}
+            var item=clean.replacingOccurrences(of:"|",with:"｜")
+                .replacingOccurrences(of:#"^(?:[-*•>]+\s*|\d+[.、)）]\s*)"#,with:"",options:.regularExpression)
+                .trimmingCharacters(in:whitespace)
+            if item.hasPrefix("｜") && item.hasSuffix("｜") && item.count>1 {
+                item=String(item.dropFirst().dropLast())
+            }
+            let cells=item.components(separatedBy:"｜").map{$0.trimmingCharacters(in:whitespace)}
+            if cells.allSatisfy({$0.trimmingCharacters(in:CharacterSet(charactersIn:"-: ")).isEmpty}) {return ""}
+            guard cells.count>=2 else {return "- 待核对　"+item}
+            if ["负责人","责任人","执行人"].contains(cells[0]) {return ""}
             let who=allowed.contains(cells[0]) ? cells[0] : "待确认"
             return "- "+who+"｜"+cells.dropFirst().joined(separator:"｜")
         }
         return Minutes(text:rows.joined(separator:"\n"),generated:true)
     }
+
+    // A conservative byte cap leaves room for the prompt and the generated response.
+    // Repeat speaker metadata when a single corrected turn spans multiple sections.
+    static func sections(_ record:Record,limit:Int=8600) -> [String] {
+        let labels=record.labels
+        var sections=[String](),current=""
+        func flush() {if !current.isEmpty {sections.append(current);current=""}}
+        for line in record.lines {
+            let prefix="[\(clockText(line.time))]  \(nameFor(line.speaker,labels))　"
+            if current.utf8.count+prefix.utf8.count+line.text.utf8.count+1>limit {flush()}
+            current+=prefix
+            for character in line.text {
+                if character.utf8.count+prefix.utf8.count+1>limit {
+                    // A pathological combining sequence can exceed the entire budget.
+                    for scalar in character.unicodeScalars {
+                        if current.utf8.count+scalar.utf8.count+1>limit {current+="\n";flush();current=prefix}
+                        current.unicodeScalars.append(scalar)
+                    }
+                } else {
+                    if current.utf8.count+character.utf8.count+1>limit {current+="\n";flush();current=prefix}
+                    current.append(character)
+                }
+            }
+            current+="\n"
+        }
+        flush()
+        return sections
+    }
     func make(_ record:Record) -> Minutes {
-        let latest=record.transcript
-        guard !latest.isEmpty else {return Minutes(text:"没有可总结的发言。",generated:false)}
+        let sections=Self.sections(record)
+        guard !sections.isEmpty else {return Minutes(text:"没有可总结的发言。",generated:false)}
         let cpu=CommandLine.arguments.contains("--cpu")
         do {
-            var sections=[String](), current=""
-            for row in latest.components(separatedBy:"\n") {
-                if current.utf8.count+row.utf8.count>17500 && !current.isEmpty {sections.append(current); current=""}
-                current += row+"\n"
-            }
-            if !current.isEmpty {sections.append(current)}
             var notes=[String]()
             for part in sections {notes.append(try generate(part,cpu:cpu))}
             if notes.count==1 {return Self.validate(notes[0],record:record)}
@@ -102,7 +158,7 @@ struct Summarizer {
             }
             return Self.validate(notes[0],record:record)
         } catch {
-            return Minutes.extract(record.lines,names:record.names)
+            return Minutes.extract(record.lines,names:record.labels)
         }
     }
 }

@@ -59,15 +59,14 @@ struct EditSpeech:View {
         VStack(alignment:.leading,spacing:16) {
             HStack {Text("校对发言").font(.title2.bold()); Spacer();Text(clockText(line.time)).foregroundStyle(quiet).monospacedDigit()}
             if line.speaker>=0 {
-                Text("统一改名　·　"+nameFor(line.speaker,m.names)).fontWeight(.medium)
+                Text("统一改名　·　"+nameFor(line.speaker,m.displayNames)).fontWeight(.medium)
                 TextField("留空使用默认称呼",text:$name).textFieldStyle(.roundedBorder)
-                Text("同一编号的所有发言都会更新姓名。").font(.caption).foregroundStyle(quiet)
+                Text("同一编号会统一改名，重名时自动附加编号。").font(.caption).foregroundStyle(quiet)
             }
             Picker("本段发言人",selection:$who) {
                 let choices=Array(Set((m.record?.speakers ?? [])+[0,-1])).sorted()
-                ForEach(choices,id:\.self) { i in Text(nameFor(i,m.names)).tag(i) }
-                let new=(choices.max() ?? 0)+1
-                Text("新发言人 \(new)").tag(new)
+                ForEach(choices,id:\.self) { i in Text(nameFor(i,m.displayNames)).tag(i) }
+                Text("新发言人 \(m.nextSpeaker)").tag(-2)
             }
             TextEditor(text:$draft).font(.system(size:15)).frame(height:108).padding(6)
                 .background(.white,in:RoundedRectangle(cornerRadius:8))
@@ -189,7 +188,7 @@ struct MeetingView:View {
                 let t=ProcessInfo.processInfo.systemUptime-(movie.began ?? 0)
                 HStack(spacing:6) {
                     Image(systemName:"record.circle.fill")
-                    Text(movie.target+"录制中")
+                    Text(movie.imagePaused ? "画面暂停" : movie.target+"录制中")
                     Text(clockText(t)).monospacedDigit()
                     Text("· 含声音")
                 }.foregroundStyle(stopRed)
@@ -224,6 +223,8 @@ struct MeetingView:View {
             } else if m.phase == .finalizing {ProgressView().controlSize(.small)}
             else {
                 Button {m.begin()} label:{Label(m.phase == .done ? "新会议" : "重新尝试",systemImage:"plus")}.buttonStyle(FlatButton(fill:jade,fg:.white))
+                    .disabled(!m.canBegin)
+                    .help(m.summarizing ? "请等待校对后的纪要完成" : !m.diskError.isEmpty ? "请重试保存或另存当前会议" : "开始新会议")
             }
         }.padding(.horizontal,26).padding(.vertical,16).background(Color.white)
     }
@@ -279,8 +280,9 @@ struct MeetingView:View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment:.leading,spacing:2) {
+                            let visibleNames=m.displayNames
                             ForEach(m.lines) { u in
-                                SpeechRow(line:u,name:nameFor(u.speaker,m.names)) {if m.canUpdate {editing=u}}
+                                SpeechRow(line:u,name:nameFor(u.speaker,visibleNames)) {if m.canUpdate {editing=u}}
                             }
                             Color.clear.frame(height:1).id("end")
                         }.padding(.horizontal,23).padding(.vertical,10)
@@ -309,7 +311,7 @@ struct MeetingView:View {
     }
     private var noteText:String {
         if let n=m.notes {return n.text}
-        return Minutes.extract(m.lines,names:m.names,recent:true).text
+        return Minutes.extract(m.lines,names:m.displayNames,recent:true).text
     }
     private var notes:some View {
         VStack(spacing:0) {
@@ -348,15 +350,20 @@ struct MeetingView:View {
     }
     private var noteStatus:String {
         if m.phase == .finalizing {return "正在汇总全场发言，请稍候…"}
+        if m.phase == .done && m.summarizing {return "正在更新纪要，完成后将替换上次结果…"}
         if m.notes?.generated==true {
             return m.phase == .done ? "本地 AI 整理 · 请核对人名、数字和期限" : "近期小结 · 更新至 "+clockText(m.lastSummary)
         }
         return m.phase == .done ? "AI 未完成，已保留分类摘录" : "发言摘录 · 本地 AI 将定期汇总"
     }
+    private var savedCaption:String {
+        guard m.savedElsewhere else {return "已保存文字稿和会议纪要"}
+        return movie.files.isEmpty ? "已另存文字稿和纪要" : "已另存文字稿和纪要，录像仍在原位置"
+    }
     private var foot:some View {
         HStack(spacing:10) {
             Image(systemName:m.saved ? "checkmark.circle" : "info.circle").foregroundStyle(jade)
-            Text(m.phase == .done && m.saved ? "已保存文字稿和会议纪要" : m.phase == .finalizing || m.phase == .done ? "声音采集已停止" : m.source == .none ? "多人模式会按声音区分麦克风中的说话人。请先告知参会人。" : (m.micEnabled ? "麦克风独立收音，腾讯会议静音时仍会转写。请先告知参会人。" : "仅收听所选的电脑声音。请先告知参会人。"))
+            Text(m.phase == .done && m.saved ? savedCaption : m.phase == .finalizing || m.phase == .done ? "声音采集已停止" : m.source == .none ? "多人模式会按声音区分麦克风中的说话人。请先告知参会人。" : (m.micEnabled ? "麦克风独立收音，腾讯会议静音时仍会转写。请先告知参会人。" : "仅收听所选的电脑声音。请先告知参会人。"))
                 .font(.system(size:12)).foregroundStyle(quiet)
             Spacer()
             Button {m.reveal()} label:{Label("打开记录文件夹",systemImage:"folder")}
@@ -380,7 +387,14 @@ struct MeetingView:View {
                     Text(!m.diskError.isEmpty ? m.diskError : !m.notice.isEmpty ? m.notice : "暂未收到远端声音。如对方正在说话，请检查录音权限，或切换至“所有系统声音”。")
                         .font(.system(size:12)).fixedSize(horizontal:false,vertical:true)
                     Spacer()
-                    Button("隐私设置") { NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy")!) }
+                    if !m.diskError.isEmpty {
+                        Button("重试保存") {m.persist()}.disabled(m.phase == .finalizing || (m.phase == .done && m.summarizing))
+                        if m.phase == .done {
+                            Button("另存…") {m.chooseSaveFolder()}.disabled(m.summarizing)
+                        }
+                    } else {
+                        Button("隐私设置") { NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy")!) }
+                    }
                 }.padding(.horizontal,23).padding(.vertical,9).foregroundStyle(Color.brown).background(Color.yellow.opacity(0.12))
             }
             Divider()
@@ -398,7 +412,7 @@ struct MeetingView:View {
         .alert("收听所有系统声音？",isPresented:$confirmSystem) {
             Button("取消",role:.cancel){}
             Button("切换音源"){m.changeInputs(to:.system,mic:m.micEnabled)}
-        } message:{Text("其他应用播放的通话、媒体和通知也可能进入文字稿。仅当腾讯会议单独收音无效时使用。")}
+        } message:{Text("其他应用播放的通话、媒体和通知也可能进入文字稿。仅本场有效，新会议会切回腾讯会议。")}
         .frame(minWidth:890,minHeight:540)
     }
 }
