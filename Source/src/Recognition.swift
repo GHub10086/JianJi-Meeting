@@ -112,6 +112,8 @@ final class Recognition {
     private let gates: [Gate]
     private var lastEnd = [0.0,0.0]
     private var segmentation: OpaquePointer?
+    var measuredOutput:((Utterance,SpeechContour,Int)->Void)?
+    private var epoch=0
     var output: (Utterance) -> Void = {_ in}
     init(_ root:URL) throws {
         for file in ["camp.onnx","vad.onnx","model.int8.onnx","tokens.txt"] where !FileManager.default.fileExists(atPath:root.appendingPathComponent(file).path) {
@@ -230,12 +232,15 @@ final class Recognition {
                 let text = self.transcribe(part)
                 if !text.isEmpty {
                     let who = mic ? 0 : self.voices.identify(part)
-                    output(Utterance(time:start+Double(range.lowerBound)/16000, duration:Double(range.count)/16000,speaker:who,text:text))
+                    let line=Utterance(time:start+Double(range.lowerBound)/16000, duration:Double(range.count)/16000,speaker:who,text:text)
+                    if let measuredOutput {measuredOutput(line,SpeechContour(part),epoch)}
+                    else {output(line)}
                 }
             }
         }
     }
     func finish() {
+        defer {epoch+=1}
         for mic in [true,false] { accept(Array(repeating:0,count:11264),mic:mic,end:lastEnd[mic ? 0 : 1]+0.704,flush:true) }
     }
 }

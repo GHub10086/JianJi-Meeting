@@ -50,6 +50,9 @@ final class Session: ObservableObject {
     // Keep ASR cluster IDs independent of the editable, meeting-local speaker numbers.
     private var speakerMap=[Int:Int]()
     private var maxSpeaker=0
+    private var summarySources=Set<UUID>()
+    private var echoFilter=EchoFilter()
+    @Published private(set) var echoes=[EchoGroup]()
     private var lastCount=0
     private var ticket=UUID()
     private var dataRoot:URL {Bundle.main.resourceURL!.appendingPathComponent("Speech")}
@@ -67,7 +70,7 @@ final class Session: ObservableObject {
         guard capture==nil, canBegin else {return}
         // All-system capture is a one-meeting opt-in. Do not re-enable a muted mic.
         if phase != .ready && source == .system {source = .tencent}
-        speakerMap.removeAll();maxSpeaker=0
+        speakerMap.removeAll();maxSpeaker=0;echoFilter=EchoFilter();echoes=[];summarySources=[]
         ticket=UUID()
         movie.reset()
         let token=ticket, root=dataRoot
@@ -78,9 +81,9 @@ final class Session: ObservableObject {
         work.async { [self] in
             do {
                 let engine=try Recognition(root)
-                engine.output = { [weak self] item in DispatchQueue.main.async { [weak self] in
+                engine.measuredOutput = { [weak self] item,trace,epoch in DispatchQueue.main.async { [weak self] in
                     guard let self, self.ticket==token else {return}
-                    self.add(item)
+                    self.add(item,trace:trace,epoch:epoch)
                 }}
                 DispatchQueue.main.async {
                     guard self.ticket==token, self.phase == .loading else {return}
@@ -202,7 +205,7 @@ final class Session: ObservableObject {
             else {self.summarize(final:true)}
         }
     }
-    private func add(_ raw:Utterance) {
+    private func add(_ raw:Utterance,trace:SpeechContour,epoch:Int) {
         guard record != nil else {return}
         var item=raw
         if raw.speaker>0 {
@@ -215,8 +218,29 @@ final class Session: ObservableObject {
         }
         let i=lines.lastIndex(where:{$0.time<=item.time}).map{$0+1} ?? 0
         record?.lines.insert(item,at:i)
+        if let group=echoFilter.ingest(item,trace:trace,epoch:epoch) {
+            let hidden=Set(group.hidden.map(\.id))
+            record?.lines.removeAll{hidden.contains($0.id)}
+            echoes.append(group)
+            // A pending draft may already contain both copies.
+            if !summarySources.isDisjoint(with:hidden) {
+                revision+=1;notes=nil;lastCount=0;lastRun = -100
+            }
+        }
         persist()
     }
+    func restoreEcho(_ id:UUID) {
+        guard canUpdate,let i=echoes.firstIndex(where:{$0.id==id}),record != nil else {return}
+        let group=echoes.remove(at:i)
+        for line in group.hidden {
+            let place=lines.lastIndex(where:{$0.time<=line.time}).map{$0+1} ?? 0
+            record?.lines.insert(line,at:place)
+        }
+        revision+=1;lastCount=0;lastRun = -100
+        if phase == .done {summarize()} else {notes=nil}
+        persist()
+    }
+    func protectEdit(_ id:UUID) {echoFilter.exclude(id)}
     func edit(id:UUID,text:String,speaker:Int,name:String,original:Int) {
         guard let index=lines.firstIndex(where:{$0.id==id}),canUpdate else {return}
         let clean=text.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -224,6 +248,7 @@ final class Session: ObservableObject {
         // -2 means "new" until Save, including when another speaker arrived with the sheet open.
         let destination = speaker == -2 ? nextSpeaker : speaker
         guard destination >= -1 else {return}
+        echoFilter.exclude(id)
         maxSpeaker=max(maxSpeaker,destination)
         record?.lines[index].speaker=destination; record?.lines[index].text=clean
         if original>=0 {
@@ -279,6 +304,7 @@ final class Session: ObservableObject {
             snapshot.names=snapshot.labels
             snapshot.lines = snapshot.recentLines()
         }
+        summarySources=Set(snapshot.lines.map(\.id))
         let frozen=snapshot
         ai.async {
             let result=Summarizer.local.make(frozen)
@@ -297,6 +323,7 @@ final class Session: ObservableObject {
         }
     }
     private func complete(_ result:Minutes?){
+        echoFilter=EchoFilter()
         phase = .done; summarizing=false; notes=result; lastSummary=elapsed
         persist()
         if lines.isEmpty, let dir=record?.folder,

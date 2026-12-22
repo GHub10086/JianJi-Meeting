@@ -127,6 +127,53 @@ struct NoteDisplay:View {
         }.textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
     }
 }
+struct EchoReview:View {
+    @ObservedObject var m:Session
+    @Environment(\.dismiss) private var dismiss
+    private func row(_ line:Utterance,kept:Bool)->some View {
+        let current = kept ? (m.lines.first(where:{$0.id==line.id}) ?? line) : line
+        return HStack(alignment:.top,spacing:10) {
+            Text(kept ? "保留" : "已合并").font(.system(size:12,weight:.medium))
+                .foregroundStyle(kept ? jade:quiet).frame(width:48,alignment:.leading)
+            Text(nameFor(current.speaker,m.displayNames)).font(.system(size:13,weight:.medium))
+                .frame(width:94,alignment:.leading)
+            Text(current.text).font(.system(size:14)).lineSpacing(4)
+                .frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled)
+        }.fixedSize(horizontal:false,vertical:true)
+    }
+    var body:some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack {
+                Text("回声合并记录").font(.title2.bold())
+                Spacer()
+                Button("完成") {dismiss()}.keyboardShortcut(.defaultAction)
+            }
+            Text("同一句话被麦克风和会议音频同时收录时，简记会尝试保留原声。还原后两路文字都将保留，纪要会随之更新。")
+                .font(.system(size:13)).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+            Text("离开本场会议前可还原，未还原的副本不会写入文字稿。").font(.system(size:12)).foregroundStyle(quiet)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment:.leading,spacing:16) {
+                    ForEach(m.echoes.reversed()) { group in
+                        VStack(alignment:.leading,spacing:12) {
+                            HStack {
+                                Text(clockText(group.kept.first?.time ?? 0)).monospacedDigit()
+                                Text("·  两路相差约 "+String(abs(group.lagMS))+" 毫秒").foregroundStyle(quiet)
+                                Spacer()
+                                Button("还原这组") {
+                                    m.restoreEcho(group.id)
+                                    if m.echoes.isEmpty {dismiss()}
+                                }.disabled(!m.canUpdate)
+                            }.font(.system(size:12))
+                            ForEach(group.kept) {row($0,kept:true)}
+                            ForEach(group.hidden) {row($0,kept:false)}
+                        }.padding(15).background(paper,in:RoundedRectangle(cornerRadius:12))
+                    }
+                }
+            }
+        }.padding(22).frame(width:640,height:470).foregroundStyle(ink).tint(jade).background(.white)
+    }
+}
 struct MeetingView:View {
     @ObservedObject var m:Session
     @ObservedObject var movie:ScreenRecorder
@@ -134,6 +181,7 @@ struct MeetingView:View {
     @State private var editing:Utterance?
     @State private var following=true
     @State private var confirmSystem=false
+    @State private var reviewingEchoes=false
     @State private var copied=""
     @State private var showingTargets=false
     private var statusColor:Color { m.phase == .live ? stopRed : m.phase == .done ? jade : quiet }
@@ -299,6 +347,11 @@ struct MeetingView:View {
                 Text("会议文字稿").font(.system(size:17,weight:.semibold))
                 if !m.lines.isEmpty {Text("\(m.lines.count) 段").foregroundStyle(quiet).font(.system(size:12))}
                 Spacer()
+                if !m.echoes.isEmpty {
+                    Button("已合并 \(m.echoes.count) 组回声") {reviewingEchoes=true}
+                        .buttonStyle(.plain).foregroundStyle(jade).font(.system(size:12,weight:.medium))
+                        .help("查看本场的重复发言，必要时可还原")
+                }
                 if m.running {
                     Toggle("跟随",isOn:$following).toggleStyle(.checkbox).font(.system(size:12)).foregroundStyle(quiet)
                 }
@@ -324,7 +377,7 @@ struct MeetingView:View {
                         LazyVStack(alignment:.leading,spacing:2) {
                             let visibleNames=m.displayNames
                             ForEach(m.lines) { u in
-                                SpeechRow(line:u,name:nameFor(u.speaker,visibleNames)) {if m.canUpdate {editing=u}}
+                                SpeechRow(line:u,name:nameFor(u.speaker,visibleNames)) {if m.canUpdate {m.protectEdit(u.id);editing=u}}
                             }
                             Color.clear.frame(height:1).id("end")
                         }.padding(.horizontal,23).padding(.vertical,10)
@@ -464,6 +517,7 @@ struct MeetingView:View {
         }.background(.white).foregroundStyle(ink).tint(jade).preferredColorScheme(.light)
         .onChange(of:movie.state) {_,_ in showingTargets=false}
         .onChange(of:m.phase) {_,_ in showingTargets=false}
+        .sheet(isPresented:$reviewingEchoes){EchoReview(m:m)}
         .sheet(item:$editing){ u in EditSpeech(m,line:u)}
         .alert("收听所有系统声音？",isPresented:$confirmSystem) {
             Button("取消",role:.cancel){}
