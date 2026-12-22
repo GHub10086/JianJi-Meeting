@@ -43,7 +43,7 @@ import AVFoundation
                 } else {NSApp.reply(toApplicationShouldTerminate:true)}
             }
         }
-        DispatchQueue.main.async { [weak self] in self?.meeting.begin() }
+        // Opening or reopening a window never starts a meeting.
     }
     func windowShouldClose(_ sender:NSWindow)->Bool {
         NSApp.terminate(nil)
@@ -105,17 +105,21 @@ import AVFoundation
         if CommandLine.arguments.contains("--preview") {
             _=NSApplication.shared
             let session=Session()
+            func snapshot(_ name:String) throws {
+                let view=NSHostingView(rootView:MeetingView(m:session).frame(width:1040,height:676))
+                view.frame=NSRect(x:0,y:0,width:1040,height:676)
+                view.layoutSubtreeIfNeeded()
+                if let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) {
+                    view.cacheDisplay(in:view.bounds,to:bitmap)
+                    try bitmap.representation(using:.png,properties:[:])?.write(to:root.appendingPathComponent(name))
+                }
+            }
+            try snapshot("ready.png")
             session.record=rec; session.elapsed=rec.duration; session.phase = .live
             session.micReady=true; session.remoteReady=true;session.saved=true
             session.notes=notes;session.lastSummary=rec.duration
             session.levels=[0.32,0.72]
-            let view=NSHostingView(rootView:MeetingView(m:session).frame(width:1040,height:676))
-            view.frame=NSRect(x:0,y:0,width:1040,height:676)
-            view.layoutSubtreeIfNeeded()
-            if let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) {
-                view.cacheDisplay(in:view.bounds,to:bitmap)
-                try bitmap.representation(using:.png,properties:[:])?.write(to:root.appendingPathComponent("preview.png"))
-            }
+            try snapshot("preview.png")
         }
     }
     @MainActor static func main() {

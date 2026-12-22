@@ -135,26 +135,64 @@ struct MeetingView:View {
     @State private var following=true
     @State private var confirmSystem=false
     @State private var copied=""
+    @State private var showingTargets=false
     private var statusColor:Color { m.phase == .live ? stopRed : m.phase == .done ? jade : quiet }
+    private func selectVideo(screen:Bool,replacing:Bool) {
+        showingTargets=false
+        DispatchQueue.main.async {
+            guard m.phase == .live, let folder=m.record?.folder else {return}
+            if replacing {movie.chooseReplacement(screen:screen)}
+            else {movie.choose(screen:screen,folder:folder)}
+        }
+    }
+    private func videoChoice(_ name:String,_ detail:String,screen:Bool,replacing:Bool) -> some View {
+        Button {selectVideo(screen:screen,replacing:replacing)} label:{
+            HStack(spacing:12) {
+                Image(systemName:screen ? "display" : "macwindow").font(.system(size:18))
+                    .frame(width:35,height:35).foregroundStyle(jade).background(mint,in:RoundedRectangle(cornerRadius:9))
+                VStack(alignment:.leading,spacing:4) {
+                    Text(name).font(.system(size:14,weight:.semibold)).foregroundStyle(ink)
+                    Text(detail).font(.system(size:12)).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+                }
+                Spacer()
+                Image(systemName:"chevron.right").font(.caption).foregroundStyle(quiet)
+            }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
+            .background(paper,in:RoundedRectangle(cornerRadius:11))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+    private func targetButton(replacing:Bool) -> some View {
+        Button {showingTargets=true} label:{
+            HStack(spacing:6) {
+                Image(systemName:replacing ? "arrow.left.arrow.right" : "rectangle.dashed.badge.record")
+                Text(replacing ? "切换画面" : "录屏")
+                Image(systemName:"chevron.down").font(.system(size:10,weight:.semibold))
+            }
+        }.buttonStyle(FlatButton(fill:mint,fg:jade)).fixedSize()
+        .disabled(replacing && !movie.canSwitch)
+        .popover(isPresented:$showingTargets,arrowEdge:.bottom) {
+            VStack(alignment:.leading,spacing:12) {
+                Text(replacing ? "切换录制画面" : "选择录制画面").font(.system(size:17,weight:.semibold))
+                Text("自己在腾讯会议里共享时，请选择正在演示的窗口或屏幕。只选腾讯会议窗口，录不到其他应用的画面。")
+                    .font(.system(size:13)).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+                videoChoice("单个窗口…","选择 PPT 放映、浏览器或会议窗口。",screen:false,replacing:replacing)
+                videoChoice("整个屏幕…","选择共享的显示器。通知和其他窗口也会入镜。",screen:true,replacing:replacing)
+                Text(replacing ? "确认后继续写入同一段视频。取消会保留原画面。" : "视频包含简记当前收听的声音。")
+                    .font(.system(size:12)).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+            }.padding(18).frame(width:348).foregroundStyle(ink).background(Color.white)
+        }
+    }
+    private var targetHint:String {
+        if movie.change == .selecting {return "请选择要录制的画面。确认之前继续录制原画面。"}
+        if movie.change == .applying {return "正在切换画面…"}
+        if movie.meetingWindow {return "你在共享屏幕？请切换到实际演示的窗口或屏幕。"}
+        if movie.target=="整屏" {return "这块屏幕上可见的通知和其他窗口也会入镜。"}
+        return "更换共享内容后，请在这里同步切换。"
+    }
     @ViewBuilder private var recordingControl:some View {
         switch movie.state {
         case .off:
-            if m.phase == .live,let folder=m.record?.folder {
-                Menu {
-                    Button("录制单个窗口…") {movie.choose(screen:false,folder:folder)}
-                    Button("录制整个屏幕…") {movie.choose(screen:true,folder:folder)}
-                    Divider()
-                    Text("视频包含当前收听的声音")
-                } label:{
-                    HStack(spacing:7) {
-                        Image(systemName:"rectangle.dashed.badge.record")
-                        Text("录屏")
-                        Image(systemName:"chevron.down").font(.system(size:10,weight:.medium))
-                    }.foregroundStyle(jade).font(.system(size:13,weight:.medium))
-                        .padding(.horizontal,13).frame(height:36).background(mint,in:RoundedRectangle(cornerRadius:10))
-                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .help("选择需要录制的窗口或屏幕。视频会保存正在收听的声音。")
-            }
+            if m.phase == .live,m.record != nil {targetButton(replacing:false)}
         case .picking,.starting:
             Button { movie.stop() } label:{
                 Label("取消录屏",systemImage:"xmark")
@@ -181,7 +219,7 @@ struct MeetingView:View {
                     Label("已保存 \(movie.files.count) 段录像",systemImage:"film")
                 }.buttonStyle(.plain).foregroundStyle(jade).help("在访达中显示本场录像")
             } else {
-                Label("本地处理 · 未录屏",systemImage:"lock").foregroundStyle(quiet)
+                Label(m.phase == .ready ? "未收音 · 未录屏" : "本地处理 · 未录屏",systemImage:"lock").foregroundStyle(quiet)
             }
         case .recording:
             TimelineView(.periodic(from:.now,by:1)) { _ in
@@ -213,7 +251,11 @@ struct MeetingView:View {
                 Text(clockText(m.elapsed)).monospacedDigit().font(.system(size:21,weight:.medium,design:.rounded))
             }.padding(.trailing,10)
             recordingControl
-            if m.running {
+            if m.phase == .ready {
+                Button {m.begin()} label:{Label("开始会议",systemImage:"play.fill")}
+                    .buttonStyle(FlatButton(fill:jade,fg:.white))
+                    .help("按当前音源开始收音和转写，录屏需另行开启")
+            } else if m.running {
                 Button { m.phase == .live ? m.pause() : m.authorize() } label:{
                     Label(m.phase == .live ? "暂停" : "继续",systemImage:m.phase == .live ? "pause.fill" : "play.fill")
                 }.buttonStyle(FlatButton())
@@ -236,11 +278,11 @@ struct MeetingView:View {
                 else {m.changeInputs(to:v,mic:m.micEnabled)}
             })){
                 ForEach(Source.allCases){s in Text(s.rawValue).tag(s)}
-            }.labelsHidden().frame(width:162).disabled(!m.running)
+            }.labelsHidden().frame(width:162).disabled(!m.canConfigure)
             MeterView(level:m.levels[1],active:m.remoteReady)
             Divider().frame(height:22).padding(.horizontal,6)
-            Toggle("我的麦克风",isOn:Binding(get:{m.micEnabled},set:{m.changeInputs(to:m.source,mic:$0)}))
-                .toggleStyle(.switch).controlSize(.small).disabled(!m.running || m.source == .none)
+            Toggle(m.phase == .ready ? "开始后收录麦克风" : "我的麦克风",isOn:Binding(get:{m.micEnabled},set:{m.changeInputs(to:m.source,mic:$0)}))
+                .toggleStyle(.switch).controlSize(.small).disabled(!m.canConfigure || m.source == .none)
             MeterView(level:m.levels[0],active:m.micReady)
             Spacer()
             captureStatus.font(.system(size:12))
@@ -294,6 +336,7 @@ struct MeetingView:View {
     }
     private var emptyTitle:String {
         switch m.phase {
+        case .ready:return "准备开始会议"
         case .loading:return m.preparing
         case .done:return "没有检测到发言"
         case .paused:return "收听已暂停"
@@ -303,6 +346,7 @@ struct MeetingView:View {
         }
     }
     private var emptyDetail:String {
+        if m.phase == .ready {return "先选择音源，再点右上角的“开始会议”。\n需要记录画面时，开始后再点“录屏”。"}
         if m.phase == .loading {return "首次使用时，请在系统提示中允许录制所需的声音。"}
         if m.phase == .paused {return "暂停期间不会采集声音。"}
         if m.phase == .trouble {return "请检查权限和应用文件。"}
@@ -328,7 +372,7 @@ struct MeetingView:View {
             Divider()
             if m.lines.isEmpty {
                 VStack(alignment:.leading,spacing:24) {
-                    Text("边听边整理，结束后汇总全场。").foregroundStyle(quiet).font(.system(size:13))
+                    Text(m.phase == .ready ? "会议开始后，纪要会在这里更新。" : "边听边整理，结束后汇总全场。").foregroundStyle(quiet).font(.system(size:13))
                     ForEach(["会议要点","已定事项","待办事项","待确认"],id:\.self) { title in
                         HStack(spacing:12) {
                             Image(systemName:["会议要点":"list.bullet","已定事项":"checkmark.seal","待办事项":"checklist","待确认":"questionmark.circle"][title]!)
@@ -363,7 +407,7 @@ struct MeetingView:View {
     private var foot:some View {
         HStack(spacing:10) {
             Image(systemName:m.saved ? "checkmark.circle" : "info.circle").foregroundStyle(jade)
-            Text(m.phase == .done && m.saved ? savedCaption : m.phase == .finalizing || m.phase == .done ? "声音采集已停止" : m.source == .none ? "多人模式会按声音区分麦克风中的说话人。请先告知参会人。" : (m.micEnabled ? "麦克风独立收音，腾讯会议静音时仍会转写。请先告知参会人。" : "仅收听所选的电脑声音。请先告知参会人。"))
+            Text(m.phase == .ready ? "尚未收音或录屏。开始前请先告知参会人并取得同意。" : m.phase == .done && m.saved ? savedCaption : m.phase == .finalizing || m.phase == .done ? "声音采集已停止" : m.source == .none ? "多人模式会按声音区分麦克风中的说话人。请先告知参会人。" : (m.micEnabled ? "麦克风独立收音，腾讯会议静音时仍会转写。请先告知参会人。" : "仅收听所选的电脑声音。请先告知参会人。"))
                 .font(.system(size:12)).foregroundStyle(quiet)
             Spacer()
             Button {m.reveal()} label:{Label("打开记录文件夹",systemImage:"folder")}
@@ -373,6 +417,16 @@ struct MeetingView:View {
         VStack(spacing:0) {
             mainHeader
             inputStrip
+            if movie.state == .recording {
+                HStack(spacing:12) {
+                    Image(systemName:movie.target=="整屏" ? "display" : "macwindow").foregroundStyle(jade)
+                    Text("当前画面 · "+movie.targetName).font(.system(size:13,weight:.semibold))
+                        .lineLimit(1).truncationMode(.middle).frame(maxWidth:237,alignment:.leading)
+                    Text(targetHint).font(.system(size:12)).foregroundStyle(quiet).lineLimit(2)
+                    Spacer(minLength:0)
+                    targetButton(replacing:true)
+                }.padding(.horizontal,26).padding(.vertical,7).background(Color.white)
+            }
             if !movie.issue.isEmpty {
                 HStack(spacing:10) {
                     Image(systemName:"exclamationmark.triangle")
@@ -408,6 +462,8 @@ struct MeetingView:View {
             Divider()
             foot
         }.background(.white).foregroundStyle(ink).tint(jade).preferredColorScheme(.light)
+        .onChange(of:movie.state) {_,_ in showingTargets=false}
+        .onChange(of:m.phase) {_,_ in showingTargets=false}
         .sheet(item:$editing){ u in EditSpeech(m,line:u)}
         .alert("收听所有系统声音？",isPresented:$confirmSystem) {
             Button("取消",role:.cancel){}

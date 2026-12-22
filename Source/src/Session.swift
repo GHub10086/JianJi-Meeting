@@ -4,7 +4,7 @@ import AVFoundation
 import Accelerate
 
 enum Phase: String {
-    case loading="正在准备", live="正在收听", paused="已暂停", finalizing="正在整理", done="已结束", trouble="需要检查"
+    case ready="未开始", loading="正在准备", live="正在收听", paused="已暂停", finalizing="正在整理", done="已结束", trouble="需要检查"
 }
 
 final class Meter {
@@ -20,7 +20,7 @@ final class Meter {
 }
 
 final class Session: ObservableObject {
-    @Published var phase=Phase.loading
+    @Published var phase=Phase.ready
     @Published var elapsed=0.0
     @Published var record:Record?
     @Published var notes:Minutes?
@@ -57,7 +57,8 @@ final class Session: ObservableObject {
     var names:[Int:String] {record?.names ?? [:]}
     var displayNames:[Int:String] {record?.labels ?? [:]}
     var nextSpeaker:Int {max(maxSpeaker,record?.speakers.max() ?? 0, names.keys.max() ?? 0)+1}
-    var canBegin:Bool {diskError.isEmpty && !summarizing && !running && phase != .finalizing}
+    var canBegin:Bool {diskError.isEmpty && !summarizing && (phase == .ready || phase == .done || phase == .trouble)}
+    var canConfigure:Bool {phase == .ready || running}
     var running:Bool {phase == .live || phase == .paused}
     var active:Bool {running || phase == .loading || phase == .finalizing || summarizing}
     var canUpdate:Bool {phase == .live || phase == .paused || phase == .done}
@@ -65,7 +66,7 @@ final class Session: ObservableObject {
     func begin(){
         guard capture==nil, canBegin else {return}
         // All-system capture is a one-meeting opt-in. Do not re-enable a muted mic.
-        if source == .system {source = .tencent}
+        if phase != .ready && source == .system {source = .tencent}
         speakerMap.removeAll();maxSpeaker=0
         ticket=UUID()
         movie.reset()
@@ -93,6 +94,7 @@ final class Session: ObservableObject {
         phase = .trouble; notice=error.localizedDescription
     }
     func authorize() {
+        guard recognizer != nil,phase == .loading || phase == .paused else {return}
         phase = .loading
         preparing="等待系统授权…"
         let token=ticket
@@ -174,7 +176,7 @@ final class Session: ObservableObject {
         if let recognizer {work.async {recognizer.finish()}}
     }
     func changeInputs(to selection:Source,mic:Bool) {
-        guard running else {return}
+        guard canConfigure else {return}
         let restart=phase == .live
         if restart {pause(keepVideo:true)}
         source=selection
@@ -182,7 +184,7 @@ final class Session: ObservableObject {
         if restart {authorize()}
     }
     func stop() {
-        guard phase != .finalizing && phase != .done else {return}
+        guard phase != .ready && phase != .finalizing && phase != .done else {return}
         closeInputs();phase = .finalizing;notice=""
         let last=recognizer
         recognizer=nil

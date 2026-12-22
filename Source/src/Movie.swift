@@ -69,14 +69,14 @@ final class MovieEncoder {
     private func checkWriting() throws {
         if writer.status != .writing {throw writer.error ?? MeetingError("录像写入中断，请检查磁盘空间。")}
     }
-    func frame(_ buffer:CVPixelBuffer,at now:Double) throws {
-        guard !finalizing else {return}
+    @discardableResult func frame(_ buffer:CVPixelBuffer,at now:Double) throws -> Bool {
+        guard !finalizing else {return false}
         try checkWriting()
         guard CVPixelBufferGetWidth(buffer)==width, CVPixelBufferGetHeight(buffer)==height else {
             throw MeetingError("画面尺寸发生变化，请重新选择录屏范围。")
         }
         let t=now-(first ?? now)
-        guard t>lastVideo+0.001,video.isReadyForMoreMediaData else {return}
+        guard t>lastVideo+0.001,video.isReadyForMoreMediaData else {return false}
         guard pixels.append(buffer,withPresentationTime:CMTime(seconds:t,preferredTimescale:60000)) else {
             throw writer.error ?? MeetingError("视频编码失败。")
         }
@@ -84,6 +84,7 @@ final class MovieEncoder {
         lastVideo=t
         // Retain at most one screen surface. Static slides may produce no new frames.
         held=buffer
+        return true
     }
     func mix(_ samples:[Float],mic:Bool,end:Double) throws {
         guard let first,!finalizing,!samples.isEmpty,end>first else {return}

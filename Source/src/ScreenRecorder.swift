@@ -17,7 +17,12 @@ final class MovieAudioBus {
 
 final class MovieClip:NSObject,SCStreamOutput,SCStreamDelegate {
     private let queue=DispatchQueue(label:"local.jianji.movie",qos:.userInitiated)
-    private var stream:SCStream?
+    fileprivate var stream:SCStream?
+    private let settings=SCStreamConfiguration()
+    private var mediaSource:ObjectIdentifier? // changed on the media queue
+    private var firstFrameOfReplacement:(()->Void)?
+    private var changing=false
+    private var generation=0
     private var pulse:DispatchSourceTimer?
     private let writer:MovieEncoder
     private var closed=false // media queue
@@ -29,17 +34,14 @@ final class MovieClip:NSObject,SCStreamOutput,SCStreamDelegate {
     var started:((Double)->Void)?
     // The media queue owns the status. An idle slide is not a suspension.
     private var suspended=false
-    private let singleWindow:Bool
     var suspensionChanged:((Bool)->Void)?
     var interrupted:((String)->Void)?
     var ended:((Result<URL,Error>)->Void)?
 
     init(filter:SCContentFilter,url:URL,bus:MovieAudioBus) throws {
-        singleWindow=filter.style == .window
         let size=filter.contentRect.size
         let scale=max(1,Double(filter.pointPixelScale))
         let (width,height)=try MovieEncoder.resolution(size.width*scale,size.height*scale)
-        let settings=SCStreamConfiguration()
         settings.width=width;settings.height=height
         settings.minimumFrameInterval=CMTime(value:1,timescale:24)
         settings.queueDepth=5
@@ -58,6 +60,45 @@ final class MovieClip:NSObject,SCStreamOutput,SCStreamDelegate {
         do {try live.addStreamOutput(self,type:.screen,sampleHandlerQueue:queue)}
         catch {writer.finish(at:ProcessInfo.processInfo.systemUptime){_ in};throw error}
         stream=live
+        mediaSource=ObjectIdentifier(live)
+    }
+    // A filter update alone need not deliver a new surface when switching
+    // back to a static slide. Start a fresh screen stream for each choice.
+    // The encoder, its timeline and the audio bus remain connected throughout.
+    func replace(_ filter:SCContentFilter,onReady:@escaping ()->Void) {
+        guard let old=stream,!stopping,!changing else {return}
+        changing=true;generation+=1
+        let request=generation
+        queue.sync {mediaSource=nil}
+        old.stopCapture { [weak self, weak old] error in
+            DispatchQueue.main.async { [weak self, weak old] in
+                guard let self,let old,self.stream === old,!self.stopping else {return}
+                if let error {self.interrupted?("无法完成画面切换。"+error.localizedDescription);return}
+                try? old.removeStreamOutput(self,type:.screen)
+                let fresh=SCStream(filter:filter,configuration:self.settings,delegate:self)
+                do {try fresh.addStreamOutput(self,type:.screen,sampleHandlerQueue:self.queue)}
+                catch {self.interrupted?("无法连接新画面。"+error.localizedDescription);return}
+                self.stream=fresh
+                self.queue.sync {
+                    self.mediaSource=ObjectIdentifier(fresh)
+                    self.firstFrameOfReplacement=onReady
+                }
+                fresh.startCapture { [weak self, weak fresh] error in
+                    DispatchQueue.main.async { [weak self, weak fresh] in
+                        guard let fresh else {return}
+                        guard let self,self.stream === fresh,!self.stopping else {
+                            if error==nil {fresh.stopCapture(completionHandler:nil)}
+                            return
+                        }
+                        if let error {self.interrupted?("新画面未能启动，请重新选择录屏。"+error.localizedDescription)}
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+8) { [weak self] in
+            guard let self,!self.stopping,self.changing,self.generation==request else {return}
+            self.interrupted?("切换后未收到新画面，已停止录屏。请保持演示窗口展开后重试。")
+        }
     }
     func start(){
         guard let stream else {return}
@@ -99,7 +140,7 @@ final class MovieClip:NSObject,SCStreamOutput,SCStreamDelegate {
         }
     }
     func stream(_ stream:SCStream,didOutputSampleBuffer sample:CMSampleBuffer,of type:SCStreamOutputType) {
-        guard type == .screen,!closed,sample.isValid else {return}
+        guard type == .screen,!closed,mediaSource==ObjectIdentifier(stream),sample.isValid else {return}
         // ScreenCaptureKit sends a suspended sample without an image buffer.
         let details=CMSampleBufferGetSampleAttachmentsArray(sample,createIfNecessary:false) as? [[SCStreamFrameInfo:Any]]
         if let code=details?.first?[.status] as? Int,code != SCFrameStatus.complete.rawValue {
@@ -112,8 +153,16 @@ final class MovieClip:NSObject,SCStreamOutput,SCStreamDelegate {
         let stamp=ProcessInfo.processInfo.systemUptime
         do {
             let wasEmpty=writer.began==nil
-            try writer.frame(buffer,at:stamp)
+            guard try writer.frame(buffer,at:stamp) else {return}
             notifySuspension(false)
+            if let ready=firstFrameOfReplacement {
+                firstFrameOfReplacement=nil
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,!self.stopping else {return}
+                    self.changing=false
+                    ready()
+                }
+            }
             if wasEmpty,let first=writer.began {
                 DispatchQueue.main.async { [weak self] in
                     guard let self,!self.stopping else {return}
@@ -123,7 +172,7 @@ final class MovieClip:NSObject,SCStreamOutput,SCStreamDelegate {
         } catch {fail(error)}
     }
     private func notifySuspension(_ value:Bool) {
-        guard singleWindow,suspended != value else {return}
+        guard suspended != value else {return}
         suspended=value
         DispatchQueue.main.async { [weak self] in
             guard let self,!self.stopping else {return}
@@ -132,7 +181,7 @@ final class MovieClip:NSObject,SCStreamOutput,SCStreamDelegate {
     }
     func stream(_ stream:SCStream,didStopWithError error:Error) {
         DispatchQueue.main.async { [weak self] in
-            guard let self else {return}
+            guard let self,self.stream === stream else {return}
             self.streamStopped=true
             if !self.stopping {self.interrupted?("画面采集已停止。"+error.localizedDescription)}
             self.deliver()
@@ -173,14 +222,19 @@ enum MoviePhase {case off,picking,starting,recording,saving,paused}
 
 final class ScreenRecorder:NSObject,ObservableObject,SCContentSharingPickerObserver {
     @Published private(set) var state=MoviePhase.off
+    enum SwitchState {case none, selecting, applying}
+    @Published private(set) var change=SwitchState.none
     @Published private(set) var target=""
+    @Published private(set) var targetName=""
+    @Published private(set) var meetingWindow=false
+    var canSwitch:Bool {state == .recording && change == .none && !ending && clip?.stream != nil}
     @Published private(set) var files=[URL]()
     @Published private(set) var began:Double?
     @Published var issue=""
     @Published private(set) var imagePaused=false
     private var sawSuspension=false
-    private var pauseMessage="窗口画面已暂停，声音仍在录制。请还原最小化的窗口。"
-    private var restoredMessage="窗口画面已恢复。暂停期间录像保留了最后一帧，请回看确认。"
+    private let pauseMessage="画面已暂停，声音仍在录制。请还原窗口，或用“切换画面”选择正在共享的内容。"
+    private let restoredMessage="画面已恢复。暂停期间录像保留了最后一帧，请回看确认。"
     let bus=MovieAudioBus()
     private var clip:MovieClip?
     private var selected:SCContentFilter?
@@ -197,7 +251,7 @@ final class ScreenRecorder:NSObject,ObservableObject,SCContentSharingPickerObser
         guard clip==nil else {return}
         deactivate()
         imagePaused=false;sawSuspension=false
-        state = .off;files=[];target="";issue="";directory=nil;number=0
+        state = .off;change = .none;files=[];target="";targetName="";meetingWindow=false;issue="";directory=nil;number=0
         selected=nil;pendingResume=false;ending=false;began=nil
     }
     func choose(screen:Bool,folder:URL) {
@@ -205,39 +259,88 @@ final class ScreenRecorder:NSObject,ObservableObject,SCContentSharingPickerObser
         issue=""
         if #available(macOS 27,*),!picker.isAvailable {issue="系统暂时无法提供录屏，请检查隐私与安全性设置。";return}
         requestedScreen=screen;directory=folder
-        var setup=SCContentSharingPickerConfiguration()
-        setup.allowedPickerModes = screen ? [.singleDisplay] : [.singleWindow]
-        setup.allowsChangingSelectedContent=false
-        picker.defaultConfiguration=setup
+        picker.defaultConfiguration=configuration(screen:screen)
         picker.maximumStreamCount=1
         picker.add(self);observing=true
         picker.isActive=true
         state = .picking
         picker.present(using:screen ? .display : .window)
     }
+    private func configuration(screen:Bool) -> SCContentSharingPickerConfiguration {
+        var setup=SCContentSharingPickerConfiguration()
+        setup.allowedPickerModes = screen ? [.singleDisplay] : [.singleWindow]
+        setup.allowsChangingSelectedContent=true
+        return setup
+    }
+    // Only an explicit action in the recording UI opens a replacement request.
+    // The picker edits the active selection. We retain the same MP4 encoder.
+    func prepareChange(screen:Bool) -> SCStream? {
+        guard canSwitch,let stream=clip?.stream else {return nil}
+        requestedScreen=screen
+        change = .selecting
+        return stream
+    }
+    func chooseReplacement(screen:Bool) {
+        guard let stream=prepareChange(screen:screen) else {return}
+        picker.setConfiguration(configuration(screen:screen),for:stream)
+        picker.present(for:stream,using:screen ? .display : .window)
+    }
     private func deactivate() {
+        change = .none
         if observing {picker.remove(self);picker.isActive=false;observing=false}
     }
     func contentSharingPicker(_ picker:SCContentSharingPicker,didCancelFor stream:SCStream?) {
         DispatchQueue.main.async { [weak self] in
-            if self?.state == .picking {self?.stop()}
+            guard let self else {return}
+            if self.state == .picking && stream==nil {self.stop()}
+            else if self.change == .selecting && (stream==nil || stream === self.clip?.stream) {
+                self.change = .none
+            }
         }
     }
     func contentSharingPickerStartDidFailWithError(_ error:Error) {
         DispatchQueue.main.async { [weak self] in
-            guard self?.state == .picking else {return}
-            self?.issue="无法打开录屏选择器。"+error.localizedDescription
-            self?.stop()
+            guard let self,self.state == .picking || self.change == .selecting else {return}
+            self.issue="无法打开录屏选择器。"+error.localizedDescription
+            if self.state == .picking {self.stop()} else {self.change = .none}
         }
     }
     func contentSharingPicker(_ picker:SCContentSharingPicker,didUpdateWith filter:SCContentFilter,for stream:SCStream?) {
         DispatchQueue.main.async { [weak self] in
-            guard let self,self.state == .picking,stream==nil,let folder=self.directory else {return}
-            guard filter.style == (self.requestedScreen ? .display : .window) else {
-                self.issue="未能确认选择范围，请重新选择。";self.stop();return
+            guard let self,!self.ending,let folder=self.directory else {return}
+            let matches=filter.style == (self.requestedScreen ? .display : .window)
+            if self.state == .picking,stream==nil {
+                guard matches else {
+                    self.issue="未能确认选择范围，请重新选择。";self.stop();return
+                }
+                self.record(filter,folder:folder)
+                return
             }
-            self.record(filter,folder:folder)
+            guard self.state == .recording,self.change == .selecting,
+                  let live=self.clip,let stream,stream === live.stream else {return}
+            guard matches else {
+                self.change = .none
+                self.issue="选择范围与请求不符，正在继续录制原画面。"
+                return
+            }
+            self.change = .applying
+            live.replace(filter) { [weak self,weak live] in
+                guard let self,let live,self.clip === live,
+                      self.change == .applying,self.state == .recording,!self.ending else {return}
+                self.change = .none
+                self.selected=filter
+                self.describe(filter)
+                if !self.imagePaused && self.issue != self.restoredMessage {self.issue=""}
+            }
         }
+    }
+    private func describe(_ filter:SCContentFilter) {
+        target = filter.style == .display ? "整屏" : "窗口"
+        let app=filter.style == .window ? filter.includedWindows.first?.owningApplication : nil
+        let id=app?.bundleIdentifier ?? ""
+        let name=app?.applicationName ?? ""
+        meetingWindow = id == "com.tencent.meeting" || id.hasPrefix("com.tencent.meeting.") || name.contains("腾讯会议") || name=="VooV Meeting"
+        targetName=filter.style == .display ? "整块屏幕" : (name.isEmpty ? "所选窗口" : String(name.prefix(25))+" 窗口")
     }
     // Only called with the filter returned by Apple's picker or a self-test window.
     func record(_ filter:SCContentFilter,folder:URL) {
@@ -245,7 +348,7 @@ final class ScreenRecorder:NSObject,ObservableObject,SCContentSharingPickerObser
         imagePaused=false
         if selected == nil {sawSuspension=false;issue=""}
         selected=filter;directory=folder;pendingResume=false;began=nil
-        target = filter.style == .display ? "整屏" : "窗口"
+        describe(filter)
         state = .starting
         var file:URL
         repeat {
@@ -272,6 +375,9 @@ final class ScreenRecorder:NSObject,ObservableObject,SCContentSharingPickerObser
         } catch {didFinish(.failure(error))}
     }
     func pause() {
+        // A half-applied filter must never be reused when resuming.
+        if change == .applying {selected=nil}
+        change = .none
         pendingResume=false
         if state == .picking {stop();return}
         if state == .starting || state == .recording {
@@ -286,6 +392,7 @@ final class ScreenRecorder:NSObject,ObservableObject,SCContentSharingPickerObser
         else if state == .saving {pendingResume=true}
     }
     func stop() {
+        change = .none
         selected=nil;pendingResume=false
         if let clip {
             state = .saving;clip.finish()

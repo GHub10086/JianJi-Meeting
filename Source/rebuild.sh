@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-base="${1:-../简记会议-1.2.app}"
+base="${1:-../简记会议-1.3.app}"
 test -d "$base/Contents/Resources/Speech" || { echo '请将原版应用的路径作为首个参数传入。'; exit 1; }
 out="build/简记会议.app"
 if [ -e "$out" ]; then echo '已有构建结果，请先移动原构建。'; exit 1; fi
