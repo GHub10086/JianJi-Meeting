@@ -130,11 +130,76 @@ struct NoteDisplay:View {
 }
 struct MeetingView:View {
     @ObservedObject var m:Session
+    @ObservedObject var movie:ScreenRecorder
+    init(m:Session) {self.m=m;self.movie=m.movie}
     @State private var editing:Utterance?
     @State private var following=true
     @State private var confirmSystem=false
     @State private var copied=""
     private var statusColor:Color { m.phase == .live ? stopRed : m.phase == .done ? jade : quiet }
+    @ViewBuilder private var recordingControl:some View {
+        switch movie.state {
+        case .off:
+            if m.phase == .live,let folder=m.record?.folder {
+                Menu {
+                    Button("录制单个窗口…") {movie.choose(screen:false,folder:folder)}
+                    Button("录制整个屏幕…") {movie.choose(screen:true,folder:folder)}
+                    Divider()
+                    Text("视频包含当前收听的声音")
+                } label:{
+                    HStack(spacing:7) {
+                        Image(systemName:"rectangle.dashed.badge.record")
+                        Text("录屏")
+                        Image(systemName:"chevron.down").font(.system(size:10,weight:.medium))
+                    }.foregroundStyle(jade).font(.system(size:13,weight:.medium))
+                        .padding(.horizontal,13).frame(height:36).background(mint,in:RoundedRectangle(cornerRadius:10))
+                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .help("选择需要录制的窗口或屏幕。视频会保存正在收听的声音。")
+            }
+        case .picking,.starting:
+            Button { movie.stop() } label:{
+                Label("取消录屏",systemImage:"xmark")
+            }.buttonStyle(FlatButton(fill:mint,fg:jade))
+        case .recording:
+            Button {movie.stop()} label:{
+                Label("停止录屏",systemImage:"stop.circle.fill")
+            }.buttonStyle(FlatButton(fill:stopRed,fg:.white))
+            .help("只停止并保存视频，文字转写继续")
+        case .saving:
+            HStack(spacing:8) { ProgressView().controlSize(.small);Text("保存视频…").foregroundStyle(quiet).font(.system(size:12)) }
+        case .paused:
+            Button {movie.stop()} label:{Label("结束录屏",systemImage:"stop.circle")}.buttonStyle(FlatButton(fill:paper,fg:stopRed))
+                .help("保留已录片段，继续会议时仅收音")
+        }
+    }
+    @ViewBuilder private var captureStatus:some View {
+        switch movie.state {
+        case .off:
+            if !movie.files.isEmpty {
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting(movie.files)
+                } label:{
+                    Label("已保存 \(movie.files.count) 段录像",systemImage:"film")
+                }.buttonStyle(.plain).foregroundStyle(jade).help("在访达中显示本场录像")
+            } else {
+                Label("本地处理 · 未录屏",systemImage:"lock").foregroundStyle(quiet)
+            }
+        case .recording:
+            TimelineView(.periodic(from:.now,by:1)) { _ in
+                let t=ProcessInfo.processInfo.systemUptime-(movie.began ?? 0)
+                HStack(spacing:6) {
+                    Image(systemName:"record.circle.fill")
+                    Text(movie.target+"录制中")
+                    Text(clockText(t)).monospacedDigit()
+                    Text("· 含声音")
+                }.foregroundStyle(stopRed)
+            }
+        case .picking:Text("请在系统中选择录屏范围").foregroundStyle(quiet)
+        case .starting:Text("正在连接画面…").foregroundStyle(quiet)
+        case .saving:Text("正在保存 MP4…").foregroundStyle(quiet)
+        case .paused:Text("录屏已暂停 · 继续后另存一段").foregroundStyle(quiet)
+        }
+    }
     private var mainHeader:some View {
         HStack(spacing:14) {
             Mark()
@@ -148,6 +213,7 @@ struct MeetingView:View {
                 Text(m.phase.rawValue).foregroundStyle(statusColor).font(.system(size:13,weight:.medium))
                 Text(clockText(m.elapsed)).monospacedDigit().font(.system(size:21,weight:.medium,design:.rounded))
             }.padding(.trailing,10)
+            recordingControl
             if m.running {
                 Button { m.phase == .live ? m.pause() : m.authorize() } label:{
                     Label(m.phase == .live ? "暂停" : "继续",systemImage:m.phase == .live ? "pause.fill" : "play.fill")
@@ -176,7 +242,7 @@ struct MeetingView:View {
                 .toggleStyle(.switch).controlSize(.small).disabled(!m.running || m.source == .none)
             MeterView(level:m.levels[0],active:m.micReady)
             Spacer()
-            Label("离线处理 · 不保存音频",systemImage:"lock").font(.system(size:12)).foregroundStyle(quiet)
+            captureStatus.font(.system(size:12))
         }.padding(.vertical,13).padding(.horizontal,26).background(paper)
     }
     private func copy(_ text:String, _ key:String) {
@@ -238,7 +304,7 @@ struct MeetingView:View {
         if m.phase == .loading {return "首次使用时，请在系统提示中允许录制所需的声音。"}
         if m.phase == .paused {return "暂停期间不会采集声音。"}
         if m.phase == .trouble {return "请检查权限和应用文件。"}
-        if m.phase == .done {return "可以检查输入来源和系统权限，再开始一场新会议。"}
+        if m.phase == .done {return movie.files.isEmpty ? "可以检查输入来源和系统权限，再开始一场新会议。" : "没有检测到发言。点击“打开记录文件夹”查看录像。"}
         return "说话停顿后，转写会显示在这里。\n建议佩戴耳机，减少外放回声。"
     }
     private var noteText:String {
@@ -300,6 +366,14 @@ struct MeetingView:View {
         VStack(spacing:0) {
             mainHeader
             inputStrip
+            if !movie.issue.isEmpty {
+                HStack(spacing:10) {
+                    Image(systemName:"exclamationmark.triangle")
+                    Text(movie.issue).font(.system(size:12)).lineLimit(3)
+                    Spacer()
+                    Button("关闭提示") {movie.issue=""}
+                }.padding(.horizontal,23).padding(.vertical,9).foregroundStyle(Color.brown).background(Color.yellow.opacity(0.12))
+            }
             if !m.notice.isEmpty || !m.diskError.isEmpty || m.silentRemote {
                 HStack(spacing:10){
                     Image(systemName:"exclamationmark.triangle")

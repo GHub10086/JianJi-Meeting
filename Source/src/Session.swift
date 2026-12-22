@@ -36,6 +36,7 @@ final class Session: ObservableObject {
     @Published var silentRemote=false
     @Published var preparing="载入本地语音模型…"
     @Published var saved=false
+    let movie=ScreenRecorder()
     var finished:(()->Void)?
     private var capture:AudioCapture?
     private let work=DispatchQueue(label:"com.local.jianji.asr",qos:.userInitiated)
@@ -57,6 +58,7 @@ final class Session: ObservableObject {
     func begin(){
         guard capture==nil && phase != .finalizing else {return}
         ticket=UUID()
+        movie.reset()
         let token=ticket, root=dataRoot
         phase = .loading; preparing="载入本地语音模型…"
         elapsed=0; notice=""; diskError=""; saved=false; record=nil
@@ -106,7 +108,7 @@ final class Session: ObservableObject {
         }
         notice=problems.joined(separator:"  ")
         guard micReady || remoteReady else {
-            input.stop(); phase = .paused
+            input.stop(); movie.pause();phase = .paused
             if notice.isEmpty {notice="请选择至少一路音频。"}
             return
         }
@@ -122,8 +124,10 @@ final class Session: ObservableObject {
         origin=now-elapsed; latestRemote=elapsed; silentRemote=false
         let start=origin, queue=work, meter=Meter(), solo=(source == .none)
         self.meter=meter
+        let movieBus=movie.bus
         input.delivered = { frames,mic,stamp in
             meter.take(frames,mic)
+            movieBus.push(frames,mic,stamp)
             queue.async {recognizer.accept(frames,mic:mic && !solo,end:stamp-start)}
         }
         input.change = { [weak self,weak input] in
@@ -132,6 +136,7 @@ final class Session: ObservableObject {
             self.notice="音频设备发生变化，已暂停。确认设备后点“继续”。"
         }
         phase = .live
+        movie.resume()
         tick=Timer.scheduledTimer(withTimeInterval:0.16,repeats:true) { [weak self] _ in self?.refresh() }
     }
     private func refresh(){
@@ -151,15 +156,16 @@ final class Session: ObservableObject {
         capture?.stop();capture=nil
         remoteReady=false;micReady=false;levels=[0,0];silentRemote=false
     }
-    func pause(){
+    func pause(keepVideo:Bool=false){
         guard phase == .live else {return}
+        if !keepVideo {movie.pause()}
         closeInputs()
         phase = .paused
         if let recognizer {work.async {recognizer.finish()}}
     }
     func changeInputs(to selection:Source,mic:Bool) {
         let restart=phase == .live
-        if restart {pause()}
+        if restart {pause(keepVideo:true)}
         source=selection
         micEnabled=selection == .none || mic
         if restart {authorize()}
@@ -169,13 +175,18 @@ final class Session: ObservableObject {
         closeInputs();phase = .finalizing;notice=""
         let last=recognizer
         recognizer=nil
+        let drain=DispatchGroup()
+        drain.enter()
+        movie.finishMeeting {drain.leave()}
+        drain.enter()
         work.async {
             last?.finish()
-            DispatchQueue.main.async {
-                self.persist()
-                if self.lines.isEmpty {self.complete(nil)}
-                else {self.summarize(final:true)}
-            }
+            DispatchQueue.main.async {drain.leave()}
+        }
+        drain.notify(queue:.main) {
+            self.persist()
+            if self.lines.isEmpty {self.complete(nil)}
+            else {self.summarize(final:true)}
         }
     }
     private func add(_ item:Utterance) {
