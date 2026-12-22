@@ -1,0 +1,27 @@
+简记会议 • 第三方组件与模型
+各项授权材料见同目录。所有模型在 Mac 上运行，模型文件未经训练或微调。
+
+离线语音识别及说话人处理框架
+k2-fsa / sherpa-onnx v2.0.4（macOS arm64 shared no TTS）
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4
+Microsoft / ONNX Runtime
+https://github.com/microsoft/onnxruntime
+
+语音模型
+Alibaba Group / FunAudioLLM / FunASR · SenseVoiceSmall
+https://github.com/FunAudioLLM/SenseVoice
+sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17（model.int8.onnx、tokens.txt）
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models
+Silero Team · silero_vad.onnx（应用内 vad.onnx）
+https://github.com/snakers4/silero-vad
+ModelScope / 3D-Speaker · CAM++（应用内 camp.onnx）
+3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models
+CNRS / pyannote · segmentation-3.0（应用内 segment.onnx）
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-segmentation-models
+
+本地摘要
+Qwen Team / Alibaba Cloud · Qwen3-1.7B-GGUF，Q8_0（应用内 qwen.gguf）
+https://modelscope.cn/models/Qwen/Qwen3-1.7B-GGUF
+ggml authors · llama.cpp b13569 macOS arm64
+https://github.com/ggml-org/llama.cpp/releases/tag/b13569

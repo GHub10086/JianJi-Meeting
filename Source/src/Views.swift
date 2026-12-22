@@ -1,0 +1,330 @@
+import SwiftUI
+import AppKit
+
+let jade = Color(red:0.02,green:0.41,blue:0.36)
+let ink = Color(red:0.10,green:0.17,blue:0.21)
+let quiet = Color(red:0.32,green:0.40,blue:0.44)
+let mint = Color(red:0.90,green:0.965,blue:0.944)
+let paper = Color(red:0.965,green:0.976,blue:0.976)
+let rule = Color(red:0.86,green:0.90,blue:0.90)
+let stopRed = Color(red:0.80,green:0.22,blue:0.19)
+func colorFor(_ who:Int)->Color {
+    if who < 0 {return quiet}
+    return [jade,Color(red:0.22,green:0.35,blue:0.73),Color(red:0.65,green:0.33,blue:0.11),Color(red:0.52,green:0.29,blue:0.66),Color(red:0.67,green:0.23,blue:0.39)][who%5]
+}
+struct Mark: View {
+    var body:some View {
+        HStack(spacing:3) {
+            ForEach([9,19,26,16,8],id:\.self){ h in
+                Capsule().fill(Color.white).frame(width:3,height:CGFloat(h))
+            }
+        }.frame(width:43,height:43).background(jade,in:RoundedRectangle(cornerRadius:13))
+    }
+}
+struct MeterView:View {
+    var level:Float
+    var active:Bool
+    var body:some View {
+        HStack(spacing:2) {
+            ForEach(0..<12,id:\.self){ i in
+                Capsule().fill(active && Float(i)<level*12 ? jade : rule)
+                    .frame(width:3,height:CGFloat([7,11,15,10,16,19,11,15,9,13,9,6][i]))
+            }
+        }
+    }
+}
+struct FlatButton:ButtonStyle {
+    var fill:Color=paper
+    var fg:Color=ink
+    func makeBody(configuration:Configuration)->some View {
+        configuration.label.font(.system(size:13,weight:.medium)).padding(.horizontal,16).frame(height:36)
+            .foregroundStyle(fg).background(fill,in:RoundedRectangle(cornerRadius:10))
+            .opacity(configuration.isPressed ? 0.68 : 1)
+    }
+}
+struct EditSpeech:View {
+    @ObservedObject var m:Session
+    let line:Utterance
+    @State var draft:String
+    @State var who:Int
+    @State var name:String
+    @Environment(\.dismiss) var dismiss
+    init(_ m:Session, line:Utterance) {
+        self.m=m; self.line=line
+        _draft=State(initialValue:line.text)
+        _who=State(initialValue:line.speaker)
+        _name=State(initialValue:m.names[line.speaker] ?? "")
+    }
+    var body:some View {
+        VStack(alignment:.leading,spacing:16) {
+            HStack {Text("校对发言").font(.title2.bold()); Spacer();Text(clockText(line.time)).foregroundStyle(quiet).monospacedDigit()}
+            if line.speaker>=0 {
+                Text("统一改名　·　"+nameFor(line.speaker,m.names)).fontWeight(.medium)
+                TextField("留空使用默认称呼",text:$name).textFieldStyle(.roundedBorder)
+                Text("同一编号的所有发言都会更新姓名。").font(.caption).foregroundStyle(quiet)
+            }
+            Picker("本段发言人",selection:$who) {
+                let choices=Array(Set((m.record?.speakers ?? [])+[0,-1])).sorted()
+                ForEach(choices,id:\.self) { i in Text(nameFor(i,m.names)).tag(i) }
+                let new=(choices.max() ?? 0)+1
+                Text("新发言人 \(new)").tag(new)
+            }
+            TextEditor(text:$draft).font(.system(size:15)).frame(height:108).padding(6)
+                .background(.white,in:RoundedRectangle(cornerRadius:8))
+            HStack {
+                Spacer()
+                Button("取消"){dismiss()}.keyboardShortcut(.cancelAction)
+                Button("保存更正"){
+                    m.edit(id:line.id,text:draft,speaker:who,name:name,original:line.speaker)
+                    dismiss()
+                }.keyboardShortcut(.defaultAction).disabled(draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(24).frame(width:450).tint(jade)
+    }
+}
+struct SpeechRow:View {
+    var line:Utterance
+    var name:String
+    var edit:()->Void
+    var body:some View {
+        HStack(alignment:.top,spacing:12) {
+            let accent=colorFor(line.speaker)
+            Text(line.speaker==0 ? "我" : line.speaker<0 ? "?" : String(line.speaker))
+                .font(.system(size:13,weight:.semibold,design:.rounded)).foregroundStyle(accent)
+                .frame(width:32,height:32).background(accent.opacity(0.095),in:Circle())
+            VStack(alignment:.leading,spacing:6) {
+                HStack(spacing:10) {
+                    Button(name,action:edit).buttonStyle(.plain).font(.system(size:14,weight:.semibold)).foregroundStyle(accent)
+                    Text(clockText(line.time)).font(.system(size:12,design:.monospaced)).foregroundStyle(quiet)
+                    Spacer()
+                    Button(action:edit) {Image(systemName:"pencil").font(.system(size:13)).foregroundStyle(quiet).padding(3)}
+                        .help("更正文字、改名或调整发言人").buttonStyle(.plain)
+                }
+                Text(line.text).font(.system(size:15)).lineSpacing(5).foregroundStyle(ink)
+                    .fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+            }
+        }.padding(.vertical,10)
+    }
+}
+struct NoteDisplay:View {
+    let text:String
+    var body:some View {
+        VStack(alignment:.leading,spacing:9) {
+            let rows=text.components(separatedBy:"\n").filter{!$0.isEmpty}
+            ForEach(Array(rows.enumerated()),id:\.offset){ i,t in
+                let head=t.hasPrefix("#")
+                let plain=t.trimmingCharacters(in:CharacterSet(charactersIn:"# ")).replacingOccurrences(of:"**",with:"")
+                if head {
+                    Text(plain).foregroundStyle(jade).font(.system(size:14,weight:.semibold))
+                        .padding(.top,i==0 ? 0 : 10)
+                } else {
+                    HStack(alignment:.firstTextBaseline,spacing:8) {
+                        if plain.hasPrefix("- ") || plain.hasPrefix("* ") {Text("•").foregroundStyle(jade)}
+                        Text(plain.hasPrefix("- ") || plain.hasPrefix("* ") ? String(plain.dropFirst(2)) : plain)
+                            .font(.system(size:14)).lineSpacing(5).foregroundStyle(ink)
+                    }.fixedSize(horizontal:false,vertical:true)
+                }
+            }
+        }.textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
+    }
+}
+struct MeetingView:View {
+    @ObservedObject var m:Session
+    @State private var editing:Utterance?
+    @State private var following=true
+    @State private var confirmSystem=false
+    @State private var copied=""
+    private var statusColor:Color { m.phase == .live ? stopRed : m.phase == .done ? jade : quiet }
+    private var mainHeader:some View {
+        HStack(spacing:14) {
+            Mark()
+            VStack(alignment:.leading,spacing:3) {
+                Text("简记").font(.system(size:21,weight:.bold))
+                Text("本地会议助手").font(.system(size:12)).foregroundStyle(quiet)
+            }
+            Spacer()
+            HStack(spacing:9) {
+                Circle().fill(statusColor).frame(width:8,height:8)
+                Text(m.phase.rawValue).foregroundStyle(statusColor).font(.system(size:13,weight:.medium))
+                Text(clockText(m.elapsed)).monospacedDigit().font(.system(size:21,weight:.medium,design:.rounded))
+            }.padding(.trailing,10)
+            if m.running {
+                Button { m.phase == .live ? m.pause() : m.authorize() } label:{
+                    Label(m.phase == .live ? "暂停" : "继续",systemImage:m.phase == .live ? "pause.fill" : "play.fill")
+                }.buttonStyle(FlatButton())
+                Button {m.stop()} label:{Label("结束并整理",systemImage:"stop.fill")}.buttonStyle(FlatButton(fill:ink,fg:.white))
+            } else if m.phase == .loading {
+                Button("取消"){m.stop()}.buttonStyle(FlatButton())
+            } else if m.phase == .finalizing {ProgressView().controlSize(.small)}
+            else {
+                Button {m.begin()} label:{Label(m.phase == .done ? "新会议" : "重新尝试",systemImage:"plus")}.buttonStyle(FlatButton(fill:jade,fg:.white))
+            }
+        }.padding(.horizontal,26).padding(.vertical,16).background(Color.white)
+    }
+    private var inputStrip:some View {
+        HStack(spacing:13){
+            Image(systemName:"speaker.wave.2").foregroundStyle(jade)
+            Picker("远端音频",selection:Binding(get:{m.source},set:{v in
+                if v == .system {confirmSystem=true}
+                else {m.changeInputs(to:v,mic:m.micEnabled)}
+            })){
+                ForEach(Source.allCases){s in Text(s.rawValue).tag(s)}
+            }.labelsHidden().frame(width:162).disabled(!m.running)
+            MeterView(level:m.levels[1],active:m.remoteReady)
+            Divider().frame(height:22).padding(.horizontal,6)
+            Toggle("我的麦克风",isOn:Binding(get:{m.micEnabled},set:{m.changeInputs(to:m.source,mic:$0)}))
+                .toggleStyle(.switch).controlSize(.small).disabled(!m.running || m.source == .none)
+            MeterView(level:m.levels[0],active:m.micReady)
+            Spacer()
+            Label("离线处理 · 不保存音频",systemImage:"lock").font(.system(size:12)).foregroundStyle(quiet)
+        }.padding(.vertical,13).padding(.horizontal,26).background(paper)
+    }
+    private func copy(_ text:String, _ key:String) {
+        NSPasteboard.general.clearContents();NSPasteboard.general.setString(text,forType:.string)
+        copied=key
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.5){if copied==key {copied=""}}
+    }
+    private var transcript:some View {
+        VStack(spacing:0) {
+            HStack(spacing:10) {
+                Text("会议文字稿").font(.system(size:17,weight:.semibold))
+                if !m.lines.isEmpty {Text("\(m.lines.count) 段").foregroundStyle(quiet).font(.system(size:12))}
+                Spacer()
+                if m.running {
+                    Toggle("跟随",isOn:$following).toggleStyle(.checkbox).font(.system(size:12)).foregroundStyle(quiet)
+                }
+                Button(copied=="t" ? "已复制" : "复制") {copy(m.record?.transcript ?? "","t")}.disabled(m.lines.isEmpty)
+            }.padding(.horizontal,24).frame(height:58)
+            Divider()
+            if m.lines.isEmpty {
+                VStack(spacing:15) {
+                    Spacer()
+                    HStack(spacing:5) {
+                        ForEach(0..<19,id:\.self){ i in
+                            let h=CGFloat([9,18,14,32,51,28,18,38,58,73,43,26,40,52,34,19,24,15,7][i])
+                            Capsule().fill(jade.opacity(0.32+0.58*sin(Double(i)*0.175))).frame(width:4,height:h)
+                        }
+                    }
+                    Text(emptyTitle).font(.system(size:18,weight:.semibold)).padding(.top,10)
+                    Text(emptyDetail).font(.system(size:13)).foregroundStyle(quiet).multilineTextAlignment(.center).lineSpacing(5)
+                    Spacer()
+                }.padding(.horizontal,18).frame(maxWidth:.infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:2) {
+                            ForEach(m.lines) { u in
+                                SpeechRow(line:u,name:nameFor(u.speaker,m.names)) {if m.canUpdate {editing=u}}
+                            }
+                            Color.clear.frame(height:1).id("end")
+                        }.padding(.horizontal,23).padding(.vertical,10)
+                    }.onChange(of:m.lines.count,initial:true){_,_ in if following { proxy.scrollTo("end",anchor:.bottom) }}
+                     .onChange(of:following){_,v in if v {proxy.scrollTo("end",anchor:.bottom)}}
+                }
+            }
+        }.background(.white)
+    }
+    private var emptyTitle:String {
+        switch m.phase {
+        case .loading:return m.preparing
+        case .done:return "没有检测到发言"
+        case .paused:return "收听已暂停"
+        case .finalizing:return "正在处理最后一段声音"
+        case .trouble:return "无法启动转写"
+        case .live:return "等待第一段发言"
+        }
+    }
+    private var emptyDetail:String {
+        if m.phase == .loading {return "首次使用时，请在系统提示中允许录制所需的声音。"}
+        if m.phase == .paused {return "暂停期间不会采集声音。"}
+        if m.phase == .trouble {return "请检查权限和应用文件。"}
+        if m.phase == .done {return "可以检查输入来源和系统权限，再开始一场新会议。"}
+        return "说话停顿后，转写会显示在这里。\n建议佩戴耳机，减少外放回声。"
+    }
+    private var noteText:String {
+        if let n=m.notes {return n.text}
+        return Minutes.extract(m.lines,names:m.names,recent:true).text
+    }
+    private var notes:some View {
+        VStack(spacing:0) {
+            HStack(spacing:10) {
+                Image(systemName:"text.alignleft").foregroundStyle(jade)
+                Text("会议纪要").font(.system(size:17,weight:.semibold))
+                Spacer()
+                if m.summarizing { ProgressView().controlSize(.small) }
+                else {
+                    Button {m.summarize()} label:{Image(systemName:"arrow.clockwise")}.help("更新纪要").disabled(m.lines.isEmpty || !m.canUpdate)
+                }
+                Button(copied=="n" ? "已复制" : "复制"){copy(noteText,"n")}.disabled(m.lines.isEmpty)
+            }.padding(.horizontal,20).frame(height:58)
+            Divider()
+            if m.lines.isEmpty {
+                VStack(alignment:.leading,spacing:24) {
+                    Text("边听边整理，结束后汇总全场。").foregroundStyle(quiet).font(.system(size:13))
+                    ForEach(["会议要点","已定事项","待办事项","待确认"],id:\.self) { title in
+                        HStack(spacing:12) {
+                            Image(systemName:["会议要点":"list.bullet","已定事项":"checkmark.seal","待办事项":"checklist","待确认":"questionmark.circle"][title]!)
+                                .foregroundStyle(jade).frame(width:29,height:29).background(mint,in:RoundedRectangle(cornerRadius:8))
+                            Text(title).font(.system(size:14,weight:.medium))
+                        }
+                    }
+                    Spacer()
+                }.padding(22).frame(maxWidth:.infinity,alignment:.leading)
+            } else {
+                ScrollView {
+                    VStack(alignment:.leading,spacing:17) {
+                        Text(noteStatus).font(.system(size:12)).foregroundStyle(quiet)
+                        NoteDisplay(text:noteText)
+                    }.padding(21)
+                }
+            }
+        }.background(Color(red:0.983,green:0.99,blue:0.988))
+    }
+    private var noteStatus:String {
+        if m.phase == .finalizing {return "正在汇总全场发言，请稍候…"}
+        if m.notes?.generated==true {
+            return m.phase == .done ? "本地 AI 整理 · 请核对人名、数字和期限" : "近期小结 · 更新至 "+clockText(m.lastSummary)
+        }
+        return m.phase == .done ? "AI 未完成，已保留分类摘录" : "发言摘录 · 本地 AI 将定期汇总"
+    }
+    private var foot:some View {
+        HStack(spacing:10) {
+            Image(systemName:m.saved ? "checkmark.circle" : "info.circle").foregroundStyle(jade)
+            Text(m.phase == .done && m.saved ? "已保存文字稿和会议纪要" : m.phase == .finalizing || m.phase == .done ? "声音采集已停止" : m.source == .none ? "多人模式会按声音区分麦克风中的说话人。请先告知参会人。" : (m.micEnabled ? "麦克风独立收音，腾讯会议静音时仍会转写。请先告知参会人。" : "仅收听所选的电脑声音。请先告知参会人。"))
+                .font(.system(size:12)).foregroundStyle(quiet)
+            Spacer()
+            Button {m.reveal()} label:{Label("打开记录文件夹",systemImage:"folder")}
+        }.padding(.horizontal,24).frame(height:49).background(paper)
+    }
+    var body:some View {
+        VStack(spacing:0) {
+            mainHeader
+            inputStrip
+            if !m.notice.isEmpty || !m.diskError.isEmpty || m.silentRemote {
+                HStack(spacing:10){
+                    Image(systemName:"exclamationmark.triangle")
+                    Text(!m.diskError.isEmpty ? m.diskError : !m.notice.isEmpty ? m.notice : "暂未收到远端声音。如对方正在说话，请检查录音权限，或切换至“所有系统声音”。")
+                        .font(.system(size:12)).fixedSize(horizontal:false,vertical:true)
+                    Spacer()
+                    Button("隐私设置") { NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy")!) }
+                }.padding(.horizontal,23).padding(.vertical,9).foregroundStyle(Color.brown).background(Color.yellow.opacity(0.12))
+            }
+            Divider()
+            GeometryReader { g in
+                HStack(spacing:0) {
+                    transcript.frame(width:g.size.width*0.58)
+                    Divider()
+                    notes
+                }
+            }
+            Divider()
+            foot
+        }.background(.white).foregroundStyle(ink).tint(jade).preferredColorScheme(.light)
+        .sheet(item:$editing){ u in EditSpeech(m,line:u)}
+        .alert("收听所有系统声音？",isPresented:$confirmSystem) {
+            Button("取消",role:.cancel){}
+            Button("切换音源"){m.changeInputs(to:.system,mic:m.micEnabled)}
+        } message:{Text("其他应用播放的通话、媒体和通知也可能进入文字稿。仅当腾讯会议单独收音无效时使用。")}
+        .frame(minWidth:890,minHeight:540)
+    }
+}

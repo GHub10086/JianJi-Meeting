@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDisplayName</key><string>简记会议</string>
+<key>CFBundleName</key><string>简记会议</string>
+<key>CFBundleIdentifier</key><string>local.jianji.meeting.mac</string>
+<key>CFBundleExecutable</key><string>JianJi</string>
+<key>CFBundleIconFile</key><string>JianJi.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>将麦克风中的发言实时转成文字。腾讯会议即使静音，这一路仍独立收音。可在简记内随时关掉。</string>
+<key>NSAudioCaptureUsageDescription</key><string>在本机转写腾讯会议播放的声音，区分发言人并总结纪要。只有手动选择相应选项时才收听所有系统声音。</string>
+<key>NSDocumentsFolderUsageDescription</key><string>将会议文字稿和纪要保存在“文稿/简记会议”，不保存音频文件。</string>
+</dict></plist>
